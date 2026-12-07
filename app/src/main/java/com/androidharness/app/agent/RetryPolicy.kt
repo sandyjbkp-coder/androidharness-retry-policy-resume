@@ -2,8 +2,11 @@ package com.androidharness.app.agent
 
 import com.androidharness.app.llm.ApiException
 import java.io.IOException
-import java.time.Instant
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.time.LocalDateTime
+import java.util.Locale
 
 /**
  * Decides which provider failures are worth retrying and how long to wait.
@@ -12,7 +15,8 @@ import java.time.format.DateTimeFormatter
  */
 internal object RetryPolicy {
     const val MAX_RETRIES = 3
-    private const val BASE_DELAY_MS = 1_000L
+    internal const val BASE_DELAY_MS = 1_000L
+    internal const val JITTER_FRACTION = 0.3
 
     private val TRANSIENT_MESSAGE = Regex(
         "overloaded|rate.?limit|timeout|timed out|temporarily|try again|" +
@@ -30,10 +34,23 @@ internal object RetryPolicy {
      * because it subclasses it, an HTTP 400 must not retry even though it
      * arrives as an IOException.
      */
+    private val PERMANENT_MESSAGE = Regex(
+        "PROMOTION_MODEL_LIMIT_REACHED|promotion.?model.?limit|" +
+            "sign up for free|model (is )?(not (available|found)|restricted)|" +
+            "invalid (api )?key|unauthorized|forbidden",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun isRetryable(cause: Throwable?, message: String?): Boolean {
+        if (message != null && PERMANENT_MESSAGE.containsMatchIn(message)) return false
         var c = cause
         while (c != null) {
-            if (c is ApiException) return isRetryableCode(c.code)
+            if (c is ApiException) {
+                if (c.code == 401 || c.code == 403 || c.code == 400 || c.code == 404) return false
+                val body = c.message ?: ""
+                if (PERMANENT_MESSAGE.containsMatchIn(body)) return false
+                return isRetryableCode(c.code)
+            }
             if (c is IOException) return true
             c = c.cause
         }
@@ -44,64 +61,99 @@ internal object RetryPolicy {
     fun delayMs(attempt: Int): Long {
         val exp = (attempt - 1).coerceIn(0, 4)
         val base = BASE_DELAY_MS shl exp
-        val jitter = (base * 0.3 * (Math.random() * 2 - 1)).toLong()
+        val jitter = (base * JITTER_FRACTION * (Math.random() * 2 - 1)).toLong()
         return base + jitter
     }
 
     /**
-     * Parses rate-limit reset hints from [headers] into a delay in milliseconds
-     * relative to [nowMs]. Returns null when none of the known headers are
-     * present or parseable, in which case the caller falls back to [delayMs].
+     * Parses retry delay from HTTP response headers.
+     * Priority order:
+     *   1. retry-after-ms (most precise, milliseconds)
+     *   2. Retry-After (delay-seconds)
+     *   3. x-ratelimit-reset (future epoch timestamp → remaining ms)
+     *   4. Retry-After (HTTP-date) → remaining ms from now
+     *   5. null (caller falls back to exponential backoff)
      *
-     * Header priority:
-     *   1. `retry-after-ms` — explicit delay in ms
-     *   2. `retry-after`   — seconds (decimal) or an HTTP-date (RFC 9110)
-     *   3. `x-ratelimit-reset` — epoch seconds (or a future HTTP-date)
-     *
-     * Rules:
-     *   - Never returns a negative delay; past timestamps yield 0.
-     *   - Invalid/unparseable values fall back to null (caller uses backoff).
-     *   - [nowMs] is injected for testability; tests use fixed timestamps,
-     *     never real wall-clock time.
+     * Returns null if no header present or all parsing fails.
+     * Never returns negative; past timestamps yield 0.
+     * [nowMs] is the response receipt time (injected for testability).
      */
-    fun parseRetryAfter(headers: Map<String, String>, nowMs: Long): Long? {
-        // 1. retry-after-ms: explicit delay in milliseconds.
-        val retryAfterMsRaw = headers["retry-after-ms"]?.trim()
-        val retryAfterMs = retryAfterMsRaw?.toLongOrNull()
-        if (retryAfterMs != null) return coerceAtLeastZero(retryAfterMs)
-
-        // 2. retry-after: seconds (decimal) or an HTTP-date.
-        val retryAfter = headers["retry-after"]?.trim() ?: ""
-        if (retryAfter.isNotEmpty()) {
-            val seconds = retryAfter.toLongOrNull()
-            if (seconds != null) return coerceAtLeastZero(seconds * 1000)
-            val httpDate = parseHttpDate(retryAfter)
-            if (httpDate != null) return coerceAtLeastZero(httpDate - nowMs)
+    fun parseRetryAfter(headers: Map<String, String>, nowMs: Long = System.currentTimeMillis()): Long? {
+        // 1. retry-after-ms (highest priority, most precise)
+        headers["retry-after-ms"]?.trim()?.toLongOrNull()?.let { ms ->
+            if (ms >= 0) return ms
         }
 
-        // 3. x-ratelimit-reset: epoch seconds remaining.
-        val reset = headers["x-ratelimit-reset"]?.trim()?.toLongOrNull()
-        if (reset != null) return coerceAtLeastZero(reset * 1000 - nowMs)
+        // 2. Retry-After as delay-seconds
+        headers["retry-after"]?.trim()?.toLongOrNull()?.let { seconds ->
+            if (seconds >= 0) return seconds * 1000L
+        }
+
+        // 3 & 4. Retry-After as HTTP-date OR x-ratelimit-reset as epoch
+        // Try HTTP-date first (Retry-After header can be a date)
+        headers["retry-after"]?.trim()?.let { value ->
+            parseHttpDate(value, nowMs)?.let { delay ->
+                return delay.coerceAtLeast(0)
+            }
+        }
+
+        // x-ratelimit-reset: could be epoch seconds or epoch millis
+        headers["x-ratelimit-reset"]?.trim()?.let { value ->
+            val epoch = value.toLongOrNull()
+            if (epoch != null) {
+            // Heuristic: if the value is already in the future relative to nowMs,
+            // treat it as millis (same unit as nowMs); otherwise assume epoch seconds.
+            val resetMs = if (epoch > nowMs) epoch else epoch * 1000L
+                val remaining = resetMs - nowMs
+                if (remaining >= 0) return remaining
+                return 0L // past → 0 delay
+            }
+        }
 
         return null
     }
 
-    private fun coerceAtLeastZero(value: Long): Long = if (value < 0) 0 else value
+    /**
+     * Header-aware delay: uses parsed retry-after if available,
+     * otherwise falls back to exponential backoff with jitter.
+     */
+    fun delayMs(attempt: Int, headers: Map<String, String>, nowMs: Long = System.currentTimeMillis()): Long {
+        val parsed = parseRetryAfter(headers, nowMs)
+        return parsed ?: delayMs(attempt)
+    }
 
-    /** Parses an RFC 9110 HTTP-date into epoch milliseconds, or null if unparseable. */
-    private fun parseHttpDate(value: String): Long? {
-        val trimmed = value.trim()
-        val formats = listOf(
+    /**
+     * Parses an HTTP-date (RFC 9110) into a delay in ms from [nowMs].
+     * Supports IMF-fixdate, RFC 850, and asctime formats.
+     * Returns null if unparseable.
+     */
+    internal fun parseHttpDate(value: String, nowMs: Long): Long? {
+        val v = value.trim()
+        // IMF-fixdate and RFC 850 (both include zone)
+        val zonedFormats = listOf(
             DateTimeFormatter.RFC_1123_DATE_TIME, // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
-            DateTimeFormatter.ofPattern("EEEE, dd-MMM-yy HH:mm:ss zzz"), // RFC 850
-            DateTimeFormatter.ofPattern("EEE MMM dd HH:mm:ss yyyy", java.util.Locale.US), // asctime
-            DateTimeFormatter.ofPattern("EEE MMM  dd HH:mm:ss yyyy", java.util.Locale.US), // asctime, single-digit day padded with space
+            DateTimeFormatter.ofPattern("dd-MMM-yy HH:mm:ss z", Locale.US).withResolverStyle(ResolverStyle.LENIENT), // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT (ignore day name)
         )
-        for (fmt in formats) {
+        for (fmt in zonedFormats) {
             try {
-                return Instant.from(fmt.parse(trimmed)).toEpochMilli()
-            } catch (_: Exception) {
-                continue
+                val zdt = ZonedDateTime.parse(v, fmt)
+                return (zdt.toInstant().toEpochMilli() - nowMs).coerceAtLeast(0)
+            } catch (_: DateTimeParseException) {
+                // try next format
+            }
+        }
+        // asctime (no zone → assume GMT): Sun Nov  6 08:49:37 1994
+        val asctimeFormats = listOf(
+            DateTimeFormatter.ofPattern("EEE MMM d HH:mm:ss yyyy"),
+            DateTimeFormatter.ofPattern("EEE MMM  d HH:mm:ss yyyy"),
+        )
+        for (fmt in asctimeFormats) {
+            try {
+                val ldt = java.time.LocalDateTime.parse(v, fmt)
+                val zdt = ldt.atZone(java.time.ZoneOffset.UTC)
+                return (zdt.toInstant().toEpochMilli() - nowMs).coerceAtLeast(0)
+            } catch (_: DateTimeParseException) {
+                // try next format
             }
         }
         return null
