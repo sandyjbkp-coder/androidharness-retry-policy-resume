@@ -41,3 +41,5 @@ Thumbs.db
 
 # Gradle cache
 .gradle/
+build-out/
+.gradle/

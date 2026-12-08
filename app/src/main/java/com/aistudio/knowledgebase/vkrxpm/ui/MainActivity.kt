@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DesktopMac
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,30 +28,42 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.aistudio.knowledgebase.vkrxpm.R
 import com.aistudio.knowledgebase.vkrxpm.viewmodel.MainViewModel
+import com.aistudio.knowledgebase.vkrxpm.viewmodel.WifiViewModel
 import com.aistudio.knowledgebase.vkrxpm.ui.theme.SampleAppTheme
 import com.aistudio.knowledgebase.vkrxpm.web.WebViewScreen
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MainViewModel by viewModels()
+    private val mainViewModel: MainViewModel by viewModels()
+    private val wifiViewModel: WifiViewModel by viewModels { WifiViewModelFactory(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             SampleAppTheme {
-                val viewLocal by remember { mutableStateOf(false) }
+                val selectedTab by remember { mutableStateOf(0) } // 0=Compose, 1=WebView, 2=Wi-Fi
 
                 Scaffold(
                     topBar = {
                         TopAppBar(
                             title = { Text("AndroidHarness") },
                             actions = {
-                                IconButton(
-                                    onClick = { viewLocal = !viewLocal }
-                                ) {
+                                IconButton(onClick = { selectedTab = 0 }) {
                                     Icon(
-                                        if (viewLocal) DesktopMac else Computer,
-                                        contentDescription = if (viewLocal) "Compose" else "WebView"
+                                        DesktopMac,
+                                        contentDescription = "Compose Demo"
+                                    )
+                                }
+                                IconButton(onClick = { selectedTab = 1 }) {
+                                    Icon(
+                                        Computer,
+                                        contentDescription = "WebView Demo"
+                                    )
+                                }
+                                IconButton(onClick = { selectedTab = 2 }) {
+                                    Icon(
+                                        Wifi,
+                                        contentDescription = "Wi-Fi Scanner"
                                     )
                                 }
                             }
@@ -65,25 +78,22 @@ class MainActivity : ComponentActivity() {
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        // Section selector
-                        Text(
-                            text = if (viewLocal) "WebView Mode" else "Compose Mode",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-
-                        Divider(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = MaterialTheme.colorScheme.outline,
-                            thickness = 1.dp
-                        )
-
-                        // Conditional content
-                        if (viewLocal) {
-                            WebViewScreen(
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            MainScreen(viewModel = viewModel)
+                        when (selectedTab) {
+                            0 -> {
+                                Text(text = "Compose Demo", style = MaterialTheme.typography.titleMedium)
+                                Divider(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.outline, thickness = 1.dp)
+                                MainScreen(viewModel = mainViewModel)
+                            }
+                            1 -> {
+                                Text(text = "WebView Mode", style = MaterialTheme.typography.titleMedium)
+                                Divider(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.outline, thickness = 1.dp)
+                                WebViewScreen(modifier = Modifier.fillMaxSize())
+                            }
+                            2 -> {
+                                Text(text = "Wi-Fi Scanner", style = MaterialTheme.typography.titleMedium)
+                                Divider(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.outline, thickness = 1.dp)
+                                WifiScreen(context = this, viewModel = wifiViewModel)
+                            }
                         }
                     }
                 }
